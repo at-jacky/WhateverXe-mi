@@ -4107,6 +4107,13 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
 #ifdef KERNEL
+    {
+        const uint32_t wiringRec[6] = {
+            static_cast<uint32_t>(board.valid), board.panel,
+            board.dp, board.hdmi, board.typeC, board.dsi
+        };
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXMiWiring", wiringRec, sizeof(wiringRec));
+    }
     IOLog("WEX-MI-WIRING: valid=%u panel=0x%x dp=0x%x hdmi=0x%x typeC=0x%x dsi=0x%x\n",
         static_cast<unsigned>(board.valid), static_cast<unsigned>(board.panel),
         static_cast<unsigned>(board.dp), static_cast<unsigned>(board.hdmi),
@@ -7763,6 +7770,14 @@ struct Display13EDPRateFix {
  uint8_t raw100[24] {};
  uint8_t raw2200[16] {};
  uint8_t raw160 {};
+ uint8_t raw340[8] {};
+ uint8_t raw354[4] {};
+ uint8_t raw700[4] {};
+ uint8_t raw720[6] {};
+ bool intelOledAux {};
+ bool vesaAux {};
+ uint16_t bootNits {};
+ uint8_t dump[128] {};
  uint32_t logCount {};
 };
 static Display13EDPRateFix display13EDPFix {};
@@ -7780,6 +7795,10 @@ static void display13EDPFixOnRead(void *port, uint32_t address, void *data, uint
    const auto r100 = rawRead(port, 0x0100U, display13EDPFix.raw100, sizeof(display13EDPFix.raw100));
    const auto r160 = rawRead(port, 0x0160U, &display13EDPFix.raw160, 1U);
    const auto r2200 = rawRead(port, 0x2200U, display13EDPFix.raw2200, sizeof(display13EDPFix.raw2200));
+   const auto r340 = rawRead(port, 0x0340U, display13EDPFix.raw340, sizeof(display13EDPFix.raw340));
+   const auto r354 = rawRead(port, 0x0354U, display13EDPFix.raw354, sizeof(display13EDPFix.raw354));
+   const auto r700 = rawRead(port, 0x0700U, display13EDPFix.raw700, sizeof(display13EDPFix.raw700));
+   const auto r720 = rawRead(port, 0x0720U, display13EDPFix.raw720, sizeof(display13EDPFix.raw720));
    for (uint32_t i = 0; i < 32U; ++i) display13EDPFix.idxForLegacy[i] = 0xFFU;
    display13EDPFix.count = 0U;
    display13EDPFix.maxLegacy = 0U;
@@ -7827,6 +7846,32 @@ static void display13EDPFixOnRead(void *port, uint32_t address, void *data, uint
     (!display13IsStdRate(display13EDPFix.raw00[1]) ||
      (!r100 && !display13IsStdRate(display13EDPFix.raw100[0])) ||
      (!r2200 && display13EDPFix.raw2200[0] >= 0x14U && !display13IsStdRate(display13EDPFix.raw2200[1])));
+   display13EDPFix.intelOledAux = (!r340 && (display13EDPFix.raw340[1] & 0x10U) != 0U);
+   display13EDPFix.vesaAux = (!r700 && (display13EDPFix.raw700[1] & 0x01U) != 0U && (display13EDPFix.raw700[2] & 0x02U) != 0U);
+   display13EDPFix.bootNits = (!r354) ? static_cast<uint16_t>(static_cast<uint16_t>(display13EDPFix.raw354[0]) | (static_cast<uint16_t>(display13EDPFix.raw354[1]) << 8U)) : 0U;
+   memset(display13EDPFix.dump, 0, sizeof(display13EDPFix.dump));
+   memcpy(display13EDPFix.dump + 0, display13EDPFix.raw00, 16);
+   memcpy(display13EDPFix.dump + 16, display13EDPFix.raw10, 16);
+   memcpy(display13EDPFix.dump + 32, display13EDPFix.raw100, 24);
+   memcpy(display13EDPFix.dump + 56, display13EDPFix.raw2200, 16);
+   memcpy(display13EDPFix.dump + 72, display13EDPFix.raw60, 4);
+   display13EDPFix.dump[76] = display13EDPFix.raw160;
+   display13EDPFix.dump[77] = static_cast<uint8_t>(display13EDPFix.active);
+   display13EDPFix.dump[78] = static_cast<uint8_t>(display13EDPFix.useRateSet);
+   display13EDPFix.dump[79] = display13EDPFix.count;
+   display13EDPFix.dump[80] = display13EDPFix.maxLegacy;
+   display13EDPFix.dump[81] = display13EDPFix.curLegacy;
+   display13EDPFix.dump[82] = static_cast<uint8_t>(display13EDPFix.intelOledAux);
+   display13EDPFix.dump[83] = static_cast<uint8_t>(display13EDPFix.vesaAux);
+   memcpy(display13EDPFix.dump + 84, display13EDPFix.raw340, 8);
+   memcpy(display13EDPFix.dump + 92, display13EDPFix.raw354, 4);
+   memcpy(display13EDPFix.dump + 96, display13EDPFix.raw700, 4);
+   memcpy(display13EDPFix.dump + 100, display13EDPFix.raw720, 6);
+   display13EDPFix.dump[106] = static_cast<uint8_t>(r340 ? 1U : 0U);
+   display13EDPFix.dump[107] = static_cast<uint8_t>(r354 ? 1U : 0U);
+   display13EDPFix.dump[108] = static_cast<uint8_t>(r700 ? 1U : 0U);
+   display13EDPFix.dump[109] = static_cast<uint8_t>(r720 ? 1U : 0U);
+   IORegistryEntry::getRegistryRoot()->setProperty("WEXMiDPCD", display13EDPFix.dump, sizeof(display13EDPFix.dump));
    display13EDPFix.port = port;
    __atomic_store_n(&display13EDPFix.probed, true, __ATOMIC_RELEASE);
    const auto *b = display13EDPFix.raw00;
@@ -7919,6 +7964,66 @@ static bool display13EDPFixOnWrite(void *port, uint32_t address, const void *dat
   ++display13EDPFix.logCount;
   IOLog("WEX-MI-AUX: WR addr=0x%x len=%u b0=0x%02x\n",
    address, length, static_cast<unsigned>(static_cast<const uint8_t *>(data)[0]));
+ }
+ return false;
+}
+
+static bool display13ApplyOledBacklight(void *port, Display13AUXFn readFn, Display13AUXFn writeFn, uint32_t brightness, unsigned action) {
+ if (!port || !readFn || !writeFn || action > 2U) return false;
+ if (brightness > 65535U) brightness = 65535U;
+ uint8_t cap[4] {};
+ if (!readFn(port, 0x0340U, cap, sizeof(cap)) && (cap[1] & 0x10U)) {
+  uint8_t ctrl = 0U;
+  const auto rRd = readFn(port, 0x0344U, &ctrl, 1U);
+  const uint8_t origCtrl = ctrl;
+  const uint16_t nits = (action == 2U || brightness == 0U) ? 0U :
+   static_cast<uint16_t>(10U + (brightness * 390U) / 65535U);
+  if (action == 2U) ctrl = static_cast<uint8_t>(ctrl & ~0x10U);
+  else ctrl = static_cast<uint8_t>((ctrl & ~0x07U) | 0x10U);
+  uint32_t rCtrl = 0U;
+  if (!rRd && (action != 0U || (origCtrl & 0x10U) == 0U))
+   rCtrl = writeFn(port, 0x0344U, &ctrl, 1U);
+  uint8_t nitsBuf[2] = {
+   static_cast<uint8_t>(nits & 0xFFU),
+   static_cast<uint8_t>((nits >> 8U) & 0xFFU)
+  };
+  const uint32_t rNits = writeFn(port, 0x0354U, nitsBuf, sizeof(nitsBuf));
+  const uint32_t rec[6] = { 1U, action, brightness, nits, ctrl, (rCtrl << 16U) | (rNits & 0xFFFFU) };
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXMiOledBacklight", rec, sizeof(rec));
+  return !rRd && !rCtrl && !rNits;
+ }
+ uint8_t vcaps[3] {};
+ if (!readFn(port, 0x0700U, vcaps, sizeof(vcaps)) && (vcaps[1] & 0x01U) && (vcaps[2] & 0x02U)) {
+  uint8_t mode = 0U;
+  if (!readFn(port, 0x0721U, &mode, 1U)) {
+   mode = static_cast<uint8_t>((mode & ~3U) | 2U);
+   const auto rMode = writeFn(port, 0x0721U, &mode, 1U);
+   uint8_t bits = 0U;
+   const bool wide = (vcaps[2] & 4U) != 0U;
+   if (readFn(port, 0x0724U, &bits, 1U)) bits = 0U;
+   bits &= 31U;
+   if (!bits || bits > 16U || (!wide && bits > 8U)) bits = wide ? 12U : 8U;
+   const uint32_t maxVal = (1U << bits) - 1U;
+   const uint32_t level = (action == 2U) ? 0U :
+    static_cast<uint32_t>((static_cast<uint64_t>(brightness) * maxVal) / 65535U);
+   uint8_t lvlBuf[2] = {
+    static_cast<uint8_t>(wide ? (level >> 8U) : level),
+    static_cast<uint8_t>(wide ? (level & 0xFFU) : 0U)
+   };
+   const auto rLvl = writeFn(port, 0x0722U, lvlBuf, wide ? 2U : 1U);
+   uint32_t rEn = 0U;
+   if ((vcaps[1] & 4U) && action != 0U) {
+    uint8_t en = 0U;
+    rEn = readFn(port, 0x0720U, &en, 1U);
+    if (!rEn) {
+     en = (action == 1U) ? static_cast<uint8_t>(en | 1U) : static_cast<uint8_t>(en & ~1U);
+     rEn = writeFn(port, 0x0720U, &en, 1U);
+    }
+   }
+   const uint32_t rec[6] = { 2U, action, brightness, level, bits, (rMode << 16U) | (rLvl & 0xFFFFU) };
+   IORegistryEntry::getRegistryRoot()->setProperty("WEXMiOledBacklight", rec, sizeof(rec));
+   return !rMode && !rLvl && !rEn;
+  }
  }
  return false;
 }
@@ -8169,7 +8274,14 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  if(valid)p[0x11A]&=p[0x10];
  IOLockUnlock(c.lock);
  if(!valid || (needsDSCOff && !display13BootPanelDSCOff(port,ddi)))return kIOReturnNotReady;
- return FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
+ const auto res=FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
+#ifdef KERNEL
+ if(!res && ddi<2U && (s->adlnOutputWiring.panel&(1U<<ddi))) {
+  const uint32_t initBright=52428U;
+  display13ApplyOledBacklight(port,&wrapDisplay13ReadAUX,&wrapDisplay13WriteAUX,initBright,1U);
+ }
+#endif
+ return res;
 }
 // Deferred native clock writes are per pipe and protected by the display
 // owner lock. The native port disable finishes them before PLL/DDI teardown.
@@ -14804,6 +14916,13 @@ bool XE::display13PanelAUX(void *controller,uint32_t brightness,unsigned action)
  // it. That is the pin-enable backend when AUX enable is absent.
  ok=ok && (caps.set || c.panel.pwm.valid());
  if(ok)ok=EDPAuxBacklight::apply(transport,caps,static_cast<EDPAuxBacklight::Action>(action),brightness);
+#ifdef KERNEL
+ if(aux && powered && !ok) {
+  if(display13ApplyOledBacklight(port,&wrapDisplay13ReadAUX,&wrapDisplay13WriteAUX,brightness,action)) {
+   ok=true;caps.set=true;
+  }
+ }
+#endif
  IOLockLock(c.lock);
  ok=ok && display13PanelTarget(controller) && display13AUXReady(port,false);
  if(ok && !caps.set) {
@@ -14822,7 +14941,12 @@ bool XE::display13PanelAUX(void *controller,uint32_t brightness,unsigned action)
 uint32_t XE::display13PanelBrightness(void *controller,uint32_t brightness) {
  if(!display13PanelCapture(controller))return kIOReturnNotReady;
  auto &c=display13FBPower;
+#ifdef KERNEL
+ const bool useOledAux=c.panel.aux || (display13EDPFix.probed && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux));
+ if(useOledAux) {
+#else
  if(c.panel.aux) {
+#endif
   IOLockLock(c.panelLock);const bool ok=display13PanelAUX(controller,brightness,0);
   if(ok)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
   IOLockUnlock(c.panelLock);return ok?0:kIOReturnNotReady;
@@ -14849,7 +14973,12 @@ void XE::display13PanelPWMPeriod(void *access) {
 }
 void XE::display13PanelPWMEnable(void *access) {
  auto &c=display13FBPower;if(!c.lock)return;
+#ifdef KERNEL
+ const bool useOledAux=c.panel.aux || (display13EDPFix.probed && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux));
+ if(useOledAux) {
+#else
  if(c.panel.aux) {
+#endif
   IOLockLock(c.panelLock);
   const bool ok=access==c.access && display13PanelAUX(c.controller,c.panel.brightness,1);
   if(!ok){IOLockLock(c.lock);c.panelFaulted=true;IOLockUnlock(c.lock);}
