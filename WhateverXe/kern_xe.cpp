@@ -4108,7 +4108,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
 #ifdef KERNEL
     {
-        const uint32_t wiringRec[6] = {
+        uint32_t wiringRec[6] = {
             static_cast<uint32_t>(board.valid), board.panel,
             board.dp, board.hdmi, board.typeC, board.dsi
         };
@@ -7988,7 +7988,7 @@ static bool display13ApplyOledBacklight(void *port, Display13AUXFn readFn, Displ
    static_cast<uint8_t>((nits >> 8U) & 0xFFU)
   };
   const uint32_t rNits = writeFn(port, 0x0354U, nitsBuf, sizeof(nitsBuf));
-  const uint32_t rec[6] = { 1U, action, brightness, nits, ctrl, (rCtrl << 16U) | (rNits & 0xFFFFU) };
+  uint32_t rec[6] = { 1U, action, brightness, nits, ctrl, (rCtrl << 16U) | (rNits & 0xFFFFU) };
   IORegistryEntry::getRegistryRoot()->setProperty("WEXMiOledBacklight", rec, sizeof(rec));
   return !rRd && !rCtrl && !rNits;
  }
@@ -8020,7 +8020,7 @@ static bool display13ApplyOledBacklight(void *port, Display13AUXFn readFn, Displ
      rEn = writeFn(port, 0x0720U, &en, 1U);
     }
    }
-   const uint32_t rec[6] = { 2U, action, brightness, level, bits, (rMode << 16U) | (rLvl & 0xFFFFU) };
+   uint32_t rec[6] = { 2U, action, brightness, level, bits, (rMode << 16U) | (rLvl & 0xFFFFU) };
    IORegistryEntry::getRegistryRoot()->setProperty("WEXMiOledBacklight", rec, sizeof(rec));
    return !rMode && !rLvl && !rEn;
   }
@@ -8278,7 +8278,7 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
 #ifdef KERNEL
  if(!res && ddi<2U && (s->adlnOutputWiring.panel&(1U<<ddi))) {
   const uint32_t initBright=52428U;
-  display13ApplyOledBacklight(port,&wrapDisplay13ReadAUX,&wrapDisplay13WriteAUX,initBright,1U);
+  display13ApplyOledBacklight(port,&XE::wrapDisplay13ReadAUX,&XE::wrapDisplay13WriteAUX,initBright,1U);
  }
 #endif
  return res;
@@ -14918,7 +14918,7 @@ bool XE::display13PanelAUX(void *controller,uint32_t brightness,unsigned action)
  if(ok)ok=EDPAuxBacklight::apply(transport,caps,static_cast<EDPAuxBacklight::Action>(action),brightness);
 #ifdef KERNEL
  if(aux && powered && !ok) {
-  if(display13ApplyOledBacklight(port,&wrapDisplay13ReadAUX,&wrapDisplay13WriteAUX,brightness,action)) {
+  if(display13ApplyOledBacklight(port,&XE::wrapDisplay13ReadAUX,&XE::wrapDisplay13WriteAUX,brightness,action)) {
    ok=true;caps.set=true;
   }
  }
@@ -14942,7 +14942,7 @@ uint32_t XE::display13PanelBrightness(void *controller,uint32_t brightness) {
  if(!display13PanelCapture(controller))return kIOReturnNotReady;
  auto &c=display13FBPower;
 #ifdef KERNEL
- const bool useOledAux=c.panel.aux || (display13EDPFix.probed && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux));
+ const bool useOledAux=c.panel.aux || (__atomic_load_n(&display13EDPFix.probed,__ATOMIC_ACQUIRE) && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux));
  if(useOledAux) {
 #else
  if(c.panel.aux) {
@@ -14967,14 +14967,18 @@ void XE::display13PanelPWMPeriod(void *access) {
   if(c.panel.pwm.valid() && display13PanelPowerReference(true)) {
    io.write(0xC8254,c.panel.pwm.period);const bool ok=io.read(0xC8254)==c.panel.pwm.period;
    if(!display13PanelPowerReference(false) || !ok)c.panelFaulted=true;
+#ifdef KERNEL
+  } else if(!c.panel.aux && !(__atomic_load_n(&display13EDPFix.probed,__ATOMIC_ACQUIRE) && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux)))c.panelFaulted=true;
+#else
   } else if(!c.panel.aux)c.panelFaulted=true;
+#endif
  }
  IOLockUnlock(c.lock);
 }
 void XE::display13PanelPWMEnable(void *access) {
  auto &c=display13FBPower;if(!c.lock)return;
 #ifdef KERNEL
- const bool useOledAux=c.panel.aux || (display13EDPFix.probed && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux));
+ const bool useOledAux=c.panel.aux || (__atomic_load_n(&display13EDPFix.probed,__ATOMIC_ACQUIRE) && (display13EDPFix.intelOledAux || display13EDPFix.vesaAux));
  if(useOledAux) {
 #else
  if(c.panel.aux) {
