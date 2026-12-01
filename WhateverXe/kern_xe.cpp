@@ -7766,14 +7766,14 @@ struct Display13EDPRateFix {
  uint32_t logCount {};
 };
 static Display13EDPRateFix display13EDPFix {};
+using Display13AUXFn = uint32_t (*)(void *, uint32_t, void *, uint32_t);
 
-static void display13EDPFixOnRead(void *port, uint32_t address, void *data, uint32_t length) {
- if (!port || !data || !length || !callbackXE) return;
+static void display13EDPFixOnRead(void *port, uint32_t address, void *data, uint32_t length, uint32_t panelMask, Display13AUXFn rawRead) {
+ if (!port || !data || !length || !rawRead) return;
  const auto ddi = Display13FBMemory::field<uint32_t>(port, 0x120);
- if (ddi >= 2U || !(callbackXE->adlnOutputWiring.panel & (1U << ddi))) return;
+ if (ddi >= 2U || !(panelMask & (1U << ddi))) return;
  if (!display13EDPFix.probed && __sync_bool_compare_and_swap(&display13EDPFix.busy, 0U, 1U)) {
-  if (!display13EDPFix.probed && callbackXE->orgDisplay13ReadAUX) {
-   auto rawRead = FunctionCast(XE::wrapDisplay13ReadAUX, callbackXE->orgDisplay13ReadAUX);
+  if (!display13EDPFix.probed) {
    const auto r00 = rawRead(port, 0x0000U, display13EDPFix.raw00, sizeof(display13EDPFix.raw00));
    const auto r10 = rawRead(port, 0x0010U, display13EDPFix.raw10, sizeof(display13EDPFix.raw10));
    const auto r60 = rawRead(port, 0x0060U, display13EDPFix.raw60, sizeof(display13EDPFix.raw60));
@@ -7888,8 +7888,8 @@ static void display13EDPFixOnRead(void *port, uint32_t address, void *data, uint
  }
 }
 
-static bool display13EDPFixOnWrite(void *port, uint32_t address, const void *data, uint32_t length, uint32_t &outResult) {
- if (!port || !data || !length || !callbackXE || !callbackXE->orgDisplay13WriteAUX) return false;
+static bool display13EDPFixOnWrite(void *port, uint32_t address, const void *data, uint32_t length, Display13AUXFn rawWrite, uint32_t &outResult) {
+ if (!port || !data || !length || !rawWrite) return false;
  if (!__atomic_load_n(&display13EDPFix.probed, __ATOMIC_ACQUIRE) ||
      !display13EDPFix.active || display13EDPFix.port != port) return false;
  if (address <= 0x0100U && 0x0100U - address < length) {
@@ -7901,7 +7901,6 @@ static bool display13EDPFixOnWrite(void *port, uint32_t address, const void *dat
     uint8_t copy[16] {};
     memcpy(copy, data, length);
     copy[0x0100U - address] = 0x00U;
-    auto rawWrite = FunctionCast(XE::wrapDisplay13WriteAUX, callbackXE->orgDisplay13WriteAUX);
     const auto r = rawWrite(port, address, copy, length);
     uint32_t r115 = 0U;
     uint8_t idx = display13EDPFix.idxForLegacy[req];
@@ -7932,7 +7931,9 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
  const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
 #ifdef KERNEL
- if(!r && complete)display13EDPFixOnRead(port,address,data,length);
+ if(!r && complete && callbackXE && callbackXE->orgDisplay13ReadAUX)
+  display13EDPFixOnRead(port,address,data,length,callbackXE->adlnOutputWiring.panel,
+   FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX));
 #endif
  return r ? r : complete ? 0 : kIOReturnNotReady;
 }
@@ -7942,7 +7943,9 @@ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32
  if(!ready)return kIOReturnNotReady;
  uint32_t r=0;
 #ifdef KERNEL
- if(!display13EDPFixOnWrite(port,address,data,length,r))
+ if(!callbackXE || !callbackXE->orgDisplay13WriteAUX ||
+    !display13EDPFixOnWrite(port,address,data,length,
+     FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX),r))
 #endif
   r=FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,address,data,length);
  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
