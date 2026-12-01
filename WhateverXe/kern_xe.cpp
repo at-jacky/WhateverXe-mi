@@ -4106,6 +4106,12 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
+#ifdef KERNEL
+    IOLog("WEX-MI-WIRING: valid=%u panel=0x%x dp=0x%x hdmi=0x%x typeC=0x%x dsi=0x%x\n",
+        static_cast<unsigned>(board.valid), static_cast<unsigned>(board.panel),
+        static_cast<unsigned>(board.dp), static_cast<unsigned>(board.hdmi),
+        static_cast<unsigned>(board.typeC), static_cast<unsigned>(board.dsi));
+#endif
     if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"))) {
         pci->setProperty("N97NativeRoutingUnavailable",true);return;
     }
@@ -7724,19 +7730,221 @@ bool XE::display13AUXReady(void *port,bool command,bool retained) {
  Display13FBPowerIO io {c.map};return c.bridge.beginAUXCommand(io,config[0]);
 }
 
+#ifdef KERNEL
+static bool display13IsStdRate(uint8_t v) {
+ return v == 0x06U || v == 0x0AU || v == 0x14U || v == 0x1EU;
+}
+
+static uint8_t display13RateEntryToStd(uint16_t raw200k) {
+ switch (raw200k) {
+  case 8100U: return 0x06U;
+  case 13500U: return 0x0AU;
+  case 27000U: return 0x14U;
+  case 40500U: return 0x1EU;
+  default: return 0x00U;
+ }
+}
+
+struct Display13EDPRateFix {
+ void *port {};
+ volatile uint32_t busy {};
+ bool probed {};
+ bool active {};
+ bool useRateSet {};
+ uint8_t maxLegacy {};
+ uint8_t curLegacy {};
+ uint8_t count {};
+ uint16_t entries[8] {};
+ uint8_t legacyForIdx[8] {};
+ uint8_t idxForLegacy[32] {};
+ uint8_t raw00[16] {};
+ uint8_t raw10[16] {};
+ uint8_t raw60[16] {};
+ uint8_t raw100[24] {};
+ uint8_t raw2200[16] {};
+ uint8_t raw160 {};
+ uint32_t logCount {};
+};
+static Display13EDPRateFix display13EDPFix {};
+
+static void display13EDPFixOnRead(void *port, uint32_t address, void *data, uint32_t length) {
+ if (!port || !data || !length || !callbackXE) return;
+ const auto ddi = Display13FBMemory::field<uint32_t>(port, 0x120);
+ if (ddi >= 2U || !(callbackXE->adlnOutputWiring.panel & (1U << ddi))) return;
+ if (!display13EDPFix.probed && __sync_bool_compare_and_swap(&display13EDPFix.busy, 0U, 1U)) {
+  if (!display13EDPFix.probed && callbackXE->orgDisplay13ReadAUX) {
+   auto rawRead = FunctionCast(XE::wrapDisplay13ReadAUX, callbackXE->orgDisplay13ReadAUX);
+   const auto r00 = rawRead(port, 0x0000U, display13EDPFix.raw00, sizeof(display13EDPFix.raw00));
+   const auto r10 = rawRead(port, 0x0010U, display13EDPFix.raw10, sizeof(display13EDPFix.raw10));
+   const auto r60 = rawRead(port, 0x0060U, display13EDPFix.raw60, sizeof(display13EDPFix.raw60));
+   const auto r100 = rawRead(port, 0x0100U, display13EDPFix.raw100, sizeof(display13EDPFix.raw100));
+   const auto r160 = rawRead(port, 0x0160U, &display13EDPFix.raw160, 1U);
+   const auto r2200 = rawRead(port, 0x2200U, display13EDPFix.raw2200, sizeof(display13EDPFix.raw2200));
+   for (uint32_t i = 0; i < 32U; ++i) display13EDPFix.idxForLegacy[i] = 0xFFU;
+   display13EDPFix.count = 0U;
+   display13EDPFix.maxLegacy = 0U;
+   uint16_t maxEntry200k = 0U;
+   if (!r10) {
+    for (uint32_t i = 0; i < 8U; ++i) {
+     const uint16_t entry = static_cast<uint16_t>(display13EDPFix.raw10[2U * i]) |
+      (static_cast<uint16_t>(display13EDPFix.raw10[2U * i + 1U]) << 8U);
+     display13EDPFix.entries[i] = entry;
+     if (!entry) break;
+     display13EDPFix.count = static_cast<uint8_t>(i + 1U);
+     if (entry > maxEntry200k) maxEntry200k = entry;
+     const uint8_t std = display13RateEntryToStd(entry);
+     display13EDPFix.legacyForIdx[i] = std;
+     if (std && std < 32U && display13EDPFix.idxForLegacy[std] == 0xFFU)
+      display13EDPFix.idxForLegacy[std] = static_cast<uint8_t>(i);
+     if (std > display13EDPFix.maxLegacy) display13EDPFix.maxLegacy = std;
+    }
+   }
+   display13EDPFix.useRateSet = (display13EDPFix.count > 0U);
+   if (!display13EDPFix.maxLegacy && maxEntry200k) {
+    display13EDPFix.maxLegacy = (maxEntry200k >= 40500U) ? 0x1EU :
+     (maxEntry200k >= 27000U) ? 0x14U : (maxEntry200k >= 13500U) ? 0x0AU : 0x06U;
+   }
+   if (!display13EDPFix.maxLegacy) {
+    if (!r2200 && display13EDPFix.raw2200[0] >= 0x14U && display13IsStdRate(display13EDPFix.raw2200[1]))
+     display13EDPFix.maxLegacy = display13EDPFix.raw2200[1];
+    else if (!r00 && display13IsStdRate(display13EDPFix.raw00[1]))
+     display13EDPFix.maxLegacy = display13EDPFix.raw00[1];
+    else
+     display13EDPFix.maxLegacy = 0x14U;
+   }
+   if (!r100 && display13IsStdRate(display13EDPFix.raw100[0])) {
+    display13EDPFix.curLegacy = display13EDPFix.raw100[0];
+   } else if (!r100 && display13EDPFix.useRateSet) {
+    const uint8_t curIdx = display13EDPFix.raw100[0x15] & 7U;
+    if (curIdx < display13EDPFix.count && display13EDPFix.legacyForIdx[curIdx])
+     display13EDPFix.curLegacy = display13EDPFix.legacyForIdx[curIdx];
+    else
+     display13EDPFix.curLegacy = display13EDPFix.maxLegacy;
+   } else {
+    display13EDPFix.curLegacy = display13EDPFix.maxLegacy;
+   }
+   display13EDPFix.active = (!r00 && display13EDPFix.raw00[0] >= 0x14U) &&
+    (!display13IsStdRate(display13EDPFix.raw00[1]) ||
+     (!r100 && !display13IsStdRate(display13EDPFix.raw100[0])) ||
+     (!r2200 && display13EDPFix.raw2200[0] >= 0x14U && !display13IsStdRate(display13EDPFix.raw2200[1])));
+   display13EDPFix.port = port;
+   __atomic_store_n(&display13EDPFix.probed, true, __ATOMIC_RELEASE);
+   const auto *b = display13EDPFix.raw00;
+   IOLog("WEX-MI-DPCD: 0000(r=%x): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+    r00, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+   b = display13EDPFix.raw10;
+   IOLog("WEX-MI-DPCD: 0010(r=%x): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+    r10, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+   b = display13EDPFix.raw100;
+   IOLog("WEX-MI-DPCD: 0100(r=%x): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x 0115=%02x\n",
+    r100, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[0x15]);
+   b = display13EDPFix.raw2200;
+   IOLog("WEX-MI-DPCD: 2200(r=%x): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+    r2200, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+   b = display13EDPFix.raw60;
+   IOLog("WEX-MI-DPCD: dsc 0060(r=%x)=%02x %02x %02x %02x 0160(r=%x)=%02x plan active=%u rateSet=%u count=%u max=0x%02x cur=0x%02x\n",
+    r60, b[0], b[1], b[2], b[3], r160, static_cast<unsigned>(display13EDPFix.raw160),
+    static_cast<unsigned>(display13EDPFix.active), static_cast<unsigned>(display13EDPFix.useRateSet),
+    static_cast<unsigned>(display13EDPFix.count), static_cast<unsigned>(display13EDPFix.maxLegacy),
+    static_cast<unsigned>(display13EDPFix.curLegacy));
+  }
+  __sync_lock_release(&display13EDPFix.busy);
+ }
+ if (!__atomic_load_n(&display13EDPFix.probed, __ATOMIC_ACQUIRE) ||
+     !display13EDPFix.active || display13EDPFix.port != port) return;
+ auto *bytes = static_cast<uint8_t *>(data);
+ bool patched = false;
+ const struct { uint32_t reg; uint8_t repl; } targets[] = {
+  {0x0001U, display13EDPFix.maxLegacy},
+  {0x2201U, display13EDPFix.maxLegacy},
+  {0x0100U, display13EDPFix.curLegacy},
+ };
+ for (const auto &t : targets) {
+  if (address <= t.reg && t.reg - address < length) {
+   uint8_t &slot = bytes[t.reg - address];
+   if (!display13IsStdRate(slot)) {
+    const uint8_t orig = slot;
+    slot = t.repl;
+    patched = true;
+    if (display13EDPFix.logCount < 64U) {
+     ++display13EDPFix.logCount;
+     IOLog("WEX-MI-AUX: RD patch reg=0x%x addr=0x%x len=%u orig=0x%02x -> new=0x%02x\n",
+      t.reg, address, length, static_cast<unsigned>(orig), static_cast<unsigned>(slot));
+    }
+   }
+  }
+ }
+ if (!patched && display13EDPFix.logCount < 64U &&
+     ((address <= 0x001FU) || (address == 0x0060U) ||
+      (address >= 0x0100U && address <= 0x0116U) || (address == 0x0160U) ||
+      (address >= 0x0202U && address <= 0x0206U) || (address >= 0x2200U && address <= 0x2210U))) {
+  ++display13EDPFix.logCount;
+  IOLog("WEX-MI-AUX: RD addr=0x%x len=%u b=%02x %02x %02x %02x\n",
+   address, length,
+   static_cast<unsigned>(bytes[0]),
+   static_cast<unsigned>(length > 1U ? bytes[1] : 0U),
+   static_cast<unsigned>(length > 2U ? bytes[2] : 0U),
+   static_cast<unsigned>(length > 3U ? bytes[3] : 0U));
+ }
+}
+
+static bool display13EDPFixOnWrite(void *port, uint32_t address, const void *data, uint32_t length, uint32_t &outResult) {
+ if (!port || !data || !length || !callbackXE || !callbackXE->orgDisplay13WriteAUX) return false;
+ if (!__atomic_load_n(&display13EDPFix.probed, __ATOMIC_ACQUIRE) ||
+     !display13EDPFix.active || display13EDPFix.port != port) return false;
+ if (address <= 0x0100U && 0x0100U - address < length) {
+  const uint8_t req = static_cast<const uint8_t *>(data)[0x0100U - address];
+  if (display13IsStdRate(req)) {
+   display13EDPFix.curLegacy = req;
+   if (display13EDPFix.useRateSet && !display13IsStdRate(display13EDPFix.raw00[1]) &&
+       req < 32U && display13EDPFix.idxForLegacy[req] != 0xFFU && length <= 16U) {
+    uint8_t copy[16] {};
+    memcpy(copy, data, length);
+    copy[0x0100U - address] = 0x00U;
+    auto rawWrite = FunctionCast(XE::wrapDisplay13WriteAUX, callbackXE->orgDisplay13WriteAUX);
+    const auto r = rawWrite(port, address, copy, length);
+    uint32_t r115 = 0U;
+    uint8_t idx = display13EDPFix.idxForLegacy[req];
+    if (!r) r115 = rawWrite(port, 0x0115U, &idx, 1U);
+    if (display13EDPFix.logCount < 64U) {
+     ++display13EDPFix.logCount;
+     IOLog("WEX-MI-AUX: WR 0x100 req=0x%02x -> 0x00 r=%x + 0x115 idx=%u r=%x\n",
+      static_cast<unsigned>(req), r, static_cast<unsigned>(idx), r115);
+    }
+    outResult = r ? r : r115;
+    return true;
+   }
+  }
+ }
+ if (display13EDPFix.logCount < 64U) {
+  ++display13EDPFix.logCount;
+  IOLog("WEX-MI-AUX: WR addr=0x%x len=%u b0=0x%02x\n",
+   address, length, static_cast<unsigned>(static_cast<const uint8_t *>(data)[0]));
+ }
+ return false;
+}
+#endif
+
 uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length) {
  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
  if(!ready)return kIOReturnNotReady;
  const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
+#ifdef KERNEL
+ if(!r && complete)display13EDPFixOnRead(port,address,data,length);
+#endif
  return r ? r : complete ? 0 : kIOReturnNotReady;
 }
 uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
  if(!ready)return kIOReturnNotReady;
- const auto r=FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,address,data,length);
+ uint32_t r=0;
+#ifdef KERNEL
+ if(!display13EDPFixOnWrite(port,address,data,length,r))
+#endif
+  r=FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,address,data,length);
  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
  return r ? r : complete ? 0 : kIOReturnNotReady;
 }
