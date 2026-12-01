@@ -7971,24 +7971,57 @@ static bool display13EDPFixOnWrite(void *port, uint32_t address, const void *dat
 static bool display13ApplyOledBacklight(void *port, Display13AUXFn readFn, Display13AUXFn writeFn, uint32_t brightness, unsigned action) {
  if (!port || !readFn || !writeFn || action > 2U) return false;
  if (brightness > 65535U) brightness = 65535U;
+ uint8_t oui[3] {};
+ uint32_t rOui = 0U;
+ if (display13EDPFix.intelOledAux) {
+  rOui = readFn(port, 0x0300U, oui, sizeof(oui));
+  if (rOui || oui[0] != 0x00U || oui[1] != 0xAAU || oui[2] != 0x01U) {
+   uint8_t intelOui[3] = { 0x00U, 0xAAU, 0x01U };
+   rOui = writeFn(port, 0x0300U, intelOui, sizeof(intelOui));
+   if (!rOui) {
+    IOSleep(30);
+    readFn(port, 0x0300U, oui, sizeof(oui));
+   }
+  }
+ }
  uint8_t cap[4] {};
  if (!readFn(port, 0x0340U, cap, sizeof(cap)) && (cap[1] & 0x10U)) {
   uint8_t ctrl = 0U;
   const auto rRd = readFn(port, 0x0344U, &ctrl, 1U);
   const uint8_t origCtrl = ctrl;
-  const uint16_t nits = (action == 2U || brightness == 0U) ? 0U :
-   static_cast<uint16_t>(10U + (brightness * 390U) / 65535U);
+  uint16_t nits = 0U;
+  if (action != 2U && brightness != 0U) {
+   uint32_t scaled = 5U + static_cast<uint32_t>((static_cast<uint64_t>(brightness) * 395U) / 65403U);
+   if (scaled > 400U) scaled = 400U;
+   nits = static_cast<uint16_t>(scaled);
+  }
   if (action == 2U) ctrl = static_cast<uint8_t>(ctrl & ~0x10U);
   else ctrl = static_cast<uint8_t>((ctrl & ~0x07U) | 0x10U);
   uint32_t rCtrl = 0U;
-  if (!rRd && (action != 0U || (origCtrl & 0x10U) == 0U))
+  if (!rRd && (ctrl != origCtrl || action == 1U))
    rCtrl = writeFn(port, 0x0344U, &ctrl, 1U);
-  uint8_t nitsBuf[2] = {
+  uint8_t nitsBuf[4] = {
    static_cast<uint8_t>(nits & 0xFFU),
-   static_cast<uint8_t>((nits >> 8U) & 0xFFU)
+   static_cast<uint8_t>((nits >> 8U) & 0xFFU),
+   0U,
+   0U
   };
   const uint32_t rNits = writeFn(port, 0x0354U, nitsBuf, sizeof(nitsBuf));
-  uint32_t rec[6] = { 1U, action, brightness, nits, ctrl, (rCtrl << 16U) | (rNits & 0xFFFFU) };
+  uint8_t rbCtrl = 0U;
+  uint8_t rbNitsBuf[2] {};
+  readFn(port, 0x0344U, &rbCtrl, 1U);
+  readFn(port, 0x0354U, rbNitsBuf, sizeof(rbNitsBuf));
+  const uint16_t rbNits = static_cast<uint16_t>(rbNitsBuf[0]) | (static_cast<uint16_t>(rbNitsBuf[1]) << 8U);
+  uint32_t rec[8] = {
+   1U,
+   action,
+   brightness,
+   (static_cast<uint32_t>(rbNits) << 16U) | nits,
+   (static_cast<uint32_t>(rbCtrl) << 8U) | ctrl,
+   (static_cast<uint32_t>(oui[0]) << 16U) | (static_cast<uint32_t>(oui[1]) << 8U) | oui[2],
+   (rOui << 16U) | (rCtrl & 0xFFFFU),
+   rNits
+  };
   IORegistryEntry::getRegistryRoot()->setProperty("WEXMiOledBacklight", rec, sizeof(rec));
   return !rRd && !rCtrl && !rNits;
  }
@@ -8277,7 +8310,7 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  const auto res=FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
 #ifdef KERNEL
  if(!res && ddi<2U && (s->adlnOutputWiring.panel&(1U<<ddi))) {
-  const uint32_t initBright=52428U;
+  const uint32_t initBright=c.panel.brightness ? c.panel.brightness : 52428U;
   display13ApplyOledBacklight(port,&XE::wrapDisplay13ReadAUX,&XE::wrapDisplay13WriteAUX,initBright,1U);
  }
 #endif
@@ -15285,6 +15318,29 @@ bool XE::adlsCapturePanelPWM(void *controller) {
 uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing) {
  auto s=callbackXE;
  if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller))return kIOReturnNotReady;
+#ifdef KERNEL
+ if(s->display13FramebufferRequested && s->adlnOutputWiring.panel) {
+  static bool bootPanelCycled {};
+  if(!bootPanelCycled) {
+   bootPanelCycled=true;
+   auto &c=display13FBPower;
+   bool wasOn=false;
+   if(c.lock) {
+    IOLockLock(c.lock);
+    if(display13PanelTarget(controller)) {
+     Display13FBPanelIO io{c.map};
+     const auto st=io.read(0xC7200);
+     wasOn=(st!=UINT32_MAX && (st&0x80000000U)!=0U);
+    }
+    IOLockUnlock(c.lock);
+   }
+   uint32_t offRes=0U;
+   if(wasOn) offRes=wrapDisplay13PanelPower(controller,0);
+   uint32_t cycRec[3]={1U,static_cast<uint32_t>(wasOn),offRes};
+   IORegistryEntry::getRegistryRoot()->setProperty("WEXMiBootCycle",cycRec,sizeof(cycRec));
+  }
+ }
+#endif
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
   if(!adlsCapturePanelPWM(controller))return kIOReturnNotReady;
   *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=s->adlsPanelPWM.period;
