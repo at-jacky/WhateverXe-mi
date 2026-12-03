@@ -10516,7 +10516,7 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 				const auto wantedIPC=ipc | (Display13FBMemory::field<uint8_t>(c.controller,0x1B4C) ? 8U : 0U);
 				if(ipc!=wantedIPC) {io.write(0x45004,wantedIPC);ipc=io.read(0x45004);}
 				if(ipc==wantedIPC)
-					r=Display13WM::program(io,p,cursor,Display13FBMemory::field<uint8_t>(c.controller,0x1B0B),pipe);
+					r=Display13WM::program(io,p,cursor,Display13FBMemory::field<uint8_t>(c.controller,0x1B0B),pipe,true);
 				else r.status=Display13WM::Status::Readback;
 			} else r.status=Display13WM::Status::Input;
 			if(r.status==Display13WM::Status::Complete) {
@@ -10610,8 +10610,8 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
 		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
 	};
-	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
-	return Display13WM::latch(io,expected);
+	if(!Display13WM::clockFits(expected,targetHz,true)) {result.status=Display13WM::Status::Input;return result;}
+	return Display13WM::latch(io,expected,true,true);
 }
 
 // Called under the existing native FB mutex and display owner lock only

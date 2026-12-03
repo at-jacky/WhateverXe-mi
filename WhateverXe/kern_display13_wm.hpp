@@ -212,11 +212,11 @@ struct Program {
 // lock, verifies DDB/plane identity, and supplies the native register writer.
 // Normal0..5, transition, and the two SAGV registers all precede the surface
 // trigger. Posting reads establish programming, never scanout retirement.
-template<class IO> Program program(IO &io,const Plan &p,bool cursor,bool wm0Only,unsigned pipeIndex=0) {
+template<class IO> Program program(IO &io,const Plan &p,bool cursor,bool wm0Only,unsigned pipeIndex=0,bool allowNoSAGV=false) {
     Program r;
     if(pipeIndex>=3) {r.status=Status::Input;return r;}
     if(p.status!=Status::Complete || !p.normal[0].enable)return r;
-    if(!p.sagv.enable) {r.status=Status::SAGV;return r;}
+    if(!p.sagv.enable && !allowNoSAGV) {r.status=Status::SAGV;return r;}
     const uint32_t base=(cursor ? 0x70140 : 0x70240)+0x1000*pipeIndex;
     uint32_t regs[9] {},values[9] {};
     for(unsigned i=0;i<6;++i) {regs[i]=base+4*i;values[i]=wm0Only && i ? 0 : p.normal[i].encoded();}
@@ -286,12 +286,13 @@ inline TriggerSurfaces triggerSurfaces(const TriggerPacket *packets,uint32_t cou
 // These linear RGB/cursor WM and PIPE_WM_LINETIME equations do not consume
 // CDCLK. An unchanged hardware-verified plan is valid at another clock when
 // every consumer still fits its bandwidth. A clock request alone is no proof.
-inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
+inline bool clockFits(const Snapshot &s,uint64_t nativeHz,bool allow2PPC=false) {
+    const auto maxHz=allow2PPC ? nativeHz : nativeHz/2;
     return s.primary && s.primary->status==Status::Complete && nativeHz &&
-        s.primary->pixelHz && s.primary->pixelHz<=nativeHz/2 && s.pipePixelHz &&
-        s.pipePixelHz<=nativeHz/2 && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
+        s.primary->pixelHz && s.primary->pixelHz<=maxHz && s.pipePixelHz &&
+        s.pipePixelHz<=maxHz && s.pipeLineTime==pipeLineTime(s.primary->htotal,s.pipePixelHz) &&
         (!s.cursorActive || (s.cursor && s.cursor->status==Status::Complete &&
-            s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
+            s.cursor->pixelHz && s.cursor->pixelHz<=maxHz));
 }
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 struct Latch {
@@ -323,14 +324,14 @@ template<class IO> bool verifyWM(IO &io,Latch &r,const Plan &p,bool cursor,bool 
 // and matching live surfaces qualify retirement; a shadow read alone cannot.
 // Owner lock and pipe/engine leases remain held. IRQ needs neither this mutex
 // nor the workloop, so hardware can advance while delayUs sleeps.
-template<class IO> Latch latch(IO &io,const Snapshot &s) {
+template<class IO> Latch latch(IO &io,const Snapshot &s,bool allowNoSAGV=false,bool allow2PPC=false) {
     Latch r;
     if(s.pipeIndex>=3 || !s.transcoders.valid()) {r.status=Status::Input;return r;}
     const uint32_t bank=s.pipeIndex*0x1000;
     const auto timing=s.transcoders.timing(s.pipeIndex);
     if(!s.primary || s.primary->status!=Status::Complete || !s.primary->normal[0].enable ||
-       !s.primary->sagv.enable || !clockFits(s,s.nativeClockHz) || !s.pipeLineTime || s.pipeLineTime>511 ||
-       (s.cursorActive && (!s.cursor || s.cursor->status!=Status::Complete || !s.cursor->sagv.enable)))return r;
+       (!allowNoSAGV && !s.primary->sagv.enable) || !clockFits(s,s.nativeClockHz,allow2PPC) || !s.pipeLineTime || s.pipeLineTime>511 ||
+       (s.cursorActive && (!s.cursor || s.cursor->status!=Status::Complete || (!allowNoSAGV && !s.cursor->sagv.enable))))return r;
     const uint32_t required[] {0x45404,0x70008+bank,0x70180+bank,0x70080+bank,0x70190+bank,timing,timing+0xC,0x70040+bank};
     for(auto reg:required)
         if(!io.readable(reg))return r;
