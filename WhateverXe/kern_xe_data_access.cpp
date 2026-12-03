@@ -127,7 +127,8 @@ struct PalEfiRegisters {
 
 using PalEfiCall64 = kern_return_t (*)(uint64_t, PalEfiRegisters *, void *, size_t, uint64_t *);
 
-mach_vm_address_t orgPEHaltRestart {};
+mach_vm_address_t orgHaltAllCpus {};
+mach_vm_address_t orgPEHaltRestartInternal {};
 void **efiRuntimeServicesPtr {};
 PalEfiCall64 palEfiCall64 {};
 bool rebootPreferEfi {};
@@ -136,37 +137,44 @@ inline void outbPort(uint16_t port, uint8_t val) {
     __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
 }
 
-int wrapPEHaltRestart(unsigned int type) {
-    // kPERestartCPU == 1 (IOPlatformExpert.h)
-    if (type == 1) {
-        if (rebootPreferEfi && efiRuntimeServicesPtr && palEfiCall64) {
-            auto *rt = static_cast<const uint8_t *>(*efiRuntimeServicesPtr);
-            if (rt) {
-                uint64_t sig = 0, resetFn = 0;
-                memcpy(&sig, rt, sizeof(sig));
-                memcpy(&resetFn, rt + 0x68, sizeof(resetFn));
-                if (sig == 0x56524553544E5552ULL && resetFn) {
-                    PalEfiRegisters reg {};
-                    uint64_t stack[4] {};
-                    uint64_t status = 0;
-                    // EfiResetCold = 0, EFI_SUCCESS = 0, DataSize = 0, ResetData = NULL
-                    palEfiCall64(resetFn, &reg, stack, sizeof(stack), &status);
-                }
+void triggerHardwareReboot() {
+    if (rebootPreferEfi && efiRuntimeServicesPtr && palEfiCall64) {
+        auto *rt = static_cast<const uint8_t *>(*efiRuntimeServicesPtr);
+        if (rt) {
+            uint64_t sig = 0, resetFn = 0;
+            memcpy(&sig, rt, sizeof(sig));
+            memcpy(&resetFn, rt + 0x68, sizeof(resetFn));
+            if (sig == 0x56524553544E5552ULL && resetFn) {
+                PalEfiRegisters reg {};
+                uint64_t stack[4] {};
+                uint64_t status = 0;
+                // EfiResetCold = 0, EFI_SUCCESS = 0, DataSize = 0, ResetData = NULL
+                palEfiCall64(resetFn, &reg, stack, sizeof(stack), &status);
             }
         }
-        // Fallback / -wex-reboot-cf9: Intel PCH 0xCF9 full reset (0x0A -> 0x0E), then hard reset (0x06), then KBC (0x64 -> 0xFE)
-        outbPort(0xCF9, 0x0A);
-        IODelay(10000);
-        outbPort(0xCF9, 0x0E);
-        IODelay(500000);
-        outbPort(0xCF9, 0x02);
-        IODelay(10000);
-        outbPort(0xCF9, 0x06);
-        IODelay(500000);
-        outbPort(0x64, 0xFE);
-        IODelay(500000);
     }
-    return FunctionCast(wrapPEHaltRestart, orgPEHaltRestart)(type);
+    // Fallback / -wex-reboot-cf9: Intel PCH 0xCF9 full reset (0x0A -> 0x0E), then hard reset (0x06), then KBC (0x64 -> 0xFE)
+    outbPort(0xCF9, 0x0A);
+    IODelay(10000);
+    outbPort(0xCF9, 0x0E);
+    IODelay(500000);
+    outbPort(0xCF9, 0x02);
+    IODelay(10000);
+    outbPort(0xCF9, 0x06);
+    IODelay(500000);
+    outbPort(0x64, 0xFE);
+    IODelay(500000);
+}
+
+void wrapHaltAllCpus(int reboot) {
+    if (reboot != 0) triggerHardwareReboot();
+    FunctionCast(wrapHaltAllCpus, orgHaltAllCpus)(reboot);
+}
+
+int wrapPEHaltRestartInternal(unsigned int type, uint32_t details) {
+    // kPERestartCPU == 1 (IOPlatformExpert.h)
+    if (type == 1) triggerHardwareReboot();
+    return FunctionCast(wrapPEHaltRestartInternal, orgPEHaltRestartInternal)(type, details);
 }
 
 void setupRebootFix(KernelPatcher &p, bool preferEfi) {
@@ -175,9 +183,18 @@ void setupRebootFix(KernelPatcher &p, bool preferEfi) {
     p.clearError();
     palEfiCall64 = reinterpret_cast<PalEfiCall64>(p.solveSymbol(KernelPatcher::KernelID, "_pal_efi_call_in_64bit_mode"));
     p.clearError();
-    KernelPatcher::RouteRequest route("_PEHaltRestart", wrapPEHaltRestart, orgPEHaltRestart);
-    const bool routed = p.routeMultipleLong(KernelPatcher::KernelID, &route, 1);
+
+    KernelPatcher::RouteRequest haltRoute("_halt_all_cpus", wrapHaltAllCpus, orgHaltAllCpus);
+    const bool haltRouted = p.routeMultipleLong(KernelPatcher::KernelID, &haltRoute, 1);
     p.clearError();
+
+    bool peRouted = false;
+    if (!haltRouted) {
+        KernelPatcher::RouteRequest peRoute("_PEHaltRestartInternal", wrapPEHaltRestartInternal, orgPEHaltRestartInternal);
+        peRouted = p.routeMultipleLong(KernelPatcher::KernelID, &peRoute, 1);
+        p.clearError();
+    }
+
     bool efiReady = false;
     if (efiRuntimeServicesPtr && *efiRuntimeServicesPtr && palEfiCall64) {
         uint64_t sig = 0, resetFn = 0;
@@ -186,9 +203,11 @@ void setupRebootFix(KernelPatcher &p, bool preferEfi) {
         memcpy(&resetFn, rt + 0x68, sizeof(resetFn));
         efiReady = (sig == 0x56524553544E5552ULL && resetFn != 0);
     }
-    const uint32_t state = routed ? (preferEfi ? (efiReady ? 1 : 3) : 2) : 0;
+
+    const uint32_t mode = preferEfi ? (efiReady ? 1 : 3) : 2;
+    const uint32_t state = haltRouted ? (10 + mode) : (peRouted ? (20 + mode) : 0);
     IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeRebootFix", state, 32);
-    SYSLOG("wex", "Reboot fix state=%u (routed=%d preferEfi=%d efiReady=%d)", state, routed, preferEfi, efiReady);
+    SYSLOG("wex", "Reboot fix state=%u (halt=%d pe=%d preferEfi=%d efiReady=%d)", state, haltRouted, peRouted, preferEfi, efiReady);
 }
 }
 
