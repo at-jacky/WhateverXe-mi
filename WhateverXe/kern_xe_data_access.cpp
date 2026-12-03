@@ -6,6 +6,7 @@
 #include <Headers/kern_user.hpp>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IORegistryEntry.h>
+#include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
 
 namespace {
@@ -115,6 +116,80 @@ void setupSoftFairPlay(KernelPatcher &p) {
     IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeSoftFairPlay", fpSoftActive);
     SYSLOG("wex", "FairPlay soft KE active=%d (routed=%d prop=%d)", fpSoftActive, routed, propSet);
 }
+
+struct PalEfiRegisters {
+    uint64_t rcx;
+    uint64_t rdx;
+    uint64_t r8;
+    uint64_t r9;
+    uint64_t rax;
+};
+
+using PalEfiCall64 = kern_return_t (*)(uint64_t, PalEfiRegisters *, void *, size_t, uint64_t *);
+
+mach_vm_address_t orgPEHaltRestart {};
+void **efiRuntimeServicesPtr {};
+PalEfiCall64 palEfiCall64 {};
+bool rebootPreferEfi {};
+
+inline void outbPort(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+
+int wrapPEHaltRestart(unsigned int type) {
+    // kPERestartCPU == 1 (IOPlatformExpert.h)
+    if (type == 1) {
+        if (rebootPreferEfi && efiRuntimeServicesPtr && palEfiCall64) {
+            auto *rt = static_cast<const uint8_t *>(*efiRuntimeServicesPtr);
+            if (rt) {
+                uint64_t sig = 0, resetFn = 0;
+                memcpy(&sig, rt, sizeof(sig));
+                memcpy(&resetFn, rt + 0x68, sizeof(resetFn));
+                if (sig == 0x56524553544E5552ULL && resetFn) {
+                    PalEfiRegisters reg {};
+                    uint64_t stack[4] {};
+                    uint64_t status = 0;
+                    // EfiResetCold = 0, EFI_SUCCESS = 0, DataSize = 0, ResetData = NULL
+                    palEfiCall64(resetFn, &reg, stack, sizeof(stack), &status);
+                }
+            }
+        }
+        // Fallback / -wex-reboot-cf9: Intel PCH 0xCF9 full reset (0x0A -> 0x0E), then hard reset (0x06), then KBC (0x64 -> 0xFE)
+        outbPort(0xCF9, 0x0A);
+        IODelay(10000);
+        outbPort(0xCF9, 0x0E);
+        IODelay(500000);
+        outbPort(0xCF9, 0x02);
+        IODelay(10000);
+        outbPort(0xCF9, 0x06);
+        IODelay(500000);
+        outbPort(0x64, 0xFE);
+        IODelay(500000);
+    }
+    return FunctionCast(wrapPEHaltRestart, orgPEHaltRestart)(type);
+}
+
+void setupRebootFix(KernelPatcher &p, bool preferEfi) {
+    rebootPreferEfi = preferEfi;
+    efiRuntimeServicesPtr = reinterpret_cast<void **>(p.solveSymbol(KernelPatcher::KernelID, "_gPEEFIRuntimeServices"));
+    p.clearError();
+    palEfiCall64 = reinterpret_cast<PalEfiCall64>(p.solveSymbol(KernelPatcher::KernelID, "_pal_efi_call_in_64bit_mode"));
+    p.clearError();
+    KernelPatcher::RouteRequest route("_PEHaltRestart", wrapPEHaltRestart, orgPEHaltRestart);
+    const bool routed = p.routeMultipleLong(KernelPatcher::KernelID, &route, 1);
+    p.clearError();
+    bool efiReady = false;
+    if (efiRuntimeServicesPtr && *efiRuntimeServicesPtr && palEfiCall64) {
+        uint64_t sig = 0, resetFn = 0;
+        const auto *rt = static_cast<const uint8_t *>(*efiRuntimeServicesPtr);
+        memcpy(&sig, rt, sizeof(sig));
+        memcpy(&resetFn, rt + 0x68, sizeof(resetFn));
+        efiReady = (sig == 0x56524553544E5552ULL && resetFn != 0);
+    }
+    const uint32_t state = routed ? (preferEfi ? (efiReady ? 1 : 3) : 2) : 0;
+    IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeRebootFix", state, 32);
+    SYSLOG("wex", "Reboot fix state=%u (routed=%d preferEfi=%d efiReady=%d)", state, routed, preferEfi, efiReady);
+}
 }
 
 void XeDataAccess::init() {
@@ -123,6 +198,13 @@ void XeDataAccess::init() {
         lilu.onPatcherLoadForce([](void *, KernelPatcher &p) {
             setupSoftFairPlay(p);
         }, nullptr);
+    }
+    const bool rebootEfi = checkKernelArgument("-wex-reboot-efi");
+    const bool rebootCf9 = checkKernelArgument("-wex-reboot-cf9");
+    if ((lilu.getRunMode() & LiluAPI::RunningNormal) && (rebootEfi || rebootCf9)) {
+        lilu.onPatcherLoadForce([](void *user, KernelPatcher &p) {
+            setupRebootFix(p, user != nullptr);
+        }, rebootEfi ? reinterpret_cast<void *>(1) : nullptr);
     }
 }
 KernelPatcher::KextInfo &XeDataAccess::dependency() { return sandbox; }
