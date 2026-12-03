@@ -2,6 +2,9 @@
 #include "kern_xe_data_access.hpp"
 #include "kern_xe_data_policy.hpp"
 #include <Headers/kern_api.hpp>
+#include <Headers/kern_file.hpp>
+#include <Headers/kern_user.hpp>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/OSAtomic.h>
 
@@ -70,10 +73,57 @@ int checkMap(void *cred, void *file, void *label, int prot, int flags, uint64_t 
     }
     return result; // Preserve maxprot and every other MAC policy, including AMFI.
 }
+
+mach_vm_address_t orgCsValidatePage {};
+int (*fpGetPath)(void *, char *, int *) {};
+volatile SInt32 fpPatchedCount {};
+
+void wrapCsValidatePage(struct vnode *vp, memory_object_t pager, memory_object_offset_t page_offset,
+    const void *data, int *validated_p, int *tainted_p, int *nx_p) {
+    FunctionCast(wrapCsValidatePage, orgCsValidatePage)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+    if (!vp || !data || !fpGetPath) return;
+    char path[1024];
+    int pathlen = sizeof(path);
+    if (fpGetPath(vp, path, &pathlen) != 0 || !UserPatcher::matchSharedCachePath(path)) return;
+    static const uint8_t find[18] {
+        'b', 'o', 'a', 'r', 'd', '-', 'i', 'd', 0, 'h', 'w', '.', 'm', 'o', 'd', 'e', 'l', 0
+    };
+    static const uint8_t repl[18] {
+        'h', 'w', 'g', 'v', 'a', '-', 'i', 'd', 0, 'h', 'w', '.', 'm', 'o', 'd', 'e', 'l', 0
+    };
+    if (UNLIKELY(KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, find, sizeof(find), repl, sizeof(repl)))) {
+        if (OSIncrementAtomic(&fpPatchedCount) < 4) SYSLOG("wex", "FairPlay soft KE: patched board-id -> hwgva-id");
+    }
+}
+
+void setupSoftFairPlay(KernelPatcher &p) {
+    fpGetPath = reinterpret_cast<decltype(fpGetPath)>(p.solveSymbol(KernelPatcher::KernelID, "_vn_getpath"));
+    p.clearError();
+    bool routed = false;
+    if (fpGetPath) {
+        KernelPatcher::RouteRequest csRoute("_cs_validate_page", wrapCsValidatePage, orgCsValidatePage);
+        routed = p.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1);
+        p.clearError();
+    }
+    bool propSet = false;
+    if (auto *entry = IORegistryEntry::fromPath("/", gIODTPlane)) {
+        static char kSoftGvaId[] = "Mac-0000000000000000";
+        propSet = entry->setProperty("hwgva-id", kSoftGvaId, static_cast<uint32_t>(sizeof(kSoftGvaId)));
+        entry->release();
+    }
+    const bool fpSoftActive = routed && propSet;
+    IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeSoftFairPlay", fpSoftActive);
+    SYSLOG("wex", "FairPlay soft KE active=%d (routed=%d prop=%d)", fpSoftActive, routed, propSet);
+}
 }
 
 void XeDataAccess::init() {
     if (knownOS()) lilu.onKextLoadForce(&sandbox);
+    if ((lilu.getRunMode() & LiluAPI::RunningNormal) && checkKernelArgument("-wex-fp-soft")) {
+        lilu.onPatcherLoadForce([](void *, KernelPatcher &p) {
+            setupSoftFairPlay(p);
+        }, nullptr);
+    }
 }
 KernelPatcher::KextInfo &XeDataAccess::dependency() { return sandbox; }
 void XeDataAccess::processKernel(KernelPatcher &p) {
